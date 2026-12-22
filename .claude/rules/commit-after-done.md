@@ -12,4 +12,4 @@ After completing a task, feature, or bugfix:
 3. Create a git commit with a concise Conventional Commit message (`feat:`, `fix:`, `chore:`, `test:`, `refactor:`).
 4. Prefer one logical unit per commit (one `.tasks` unit or one bugfix).
 
-Do not leave finished work uncommitted. Do not push or open a PR unless asked.
+Do not leave finished work uncommitted. Branch and PR policy: `.claude/rules/stay-on-branch.md`.

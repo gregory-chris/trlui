@@ -25,9 +25,9 @@ crates/trlui-app/    # GUI (gpui); depends on trlui-core
 3. Implement only that task’s files and Definition of Done.
 4. Verify with the task’s testing section (`cargo check` / `cargo test` as specified).
 5. Mark the task `Done` in `.tasks/INDEX.md` and check off its Definition of Done.
-6. **Commit** the completed work (see `.claude/rules/commit-after-done.md`).
+6. **Commit** the completed work on the **current branch** (see `.claude/rules/commit-after-done.md` and `.claude/rules/stay-on-branch.md`).
 
-Prefer one task (or one clear bugfix) per commit. Keep diffs surgical; no drive-by refactors.
+Prefer one task (or one clear bugfix) per commit. Keep diffs surgical; no drive-by refactors. Do not create branches or PRs unless the prompt clearly asks.
 
 ## Project rules
 
