@@ -1,267 +1,543 @@
 # Technical Specification: Trlui
 
-## 1. Overview & Design Philosophy
-**Trlui** is a minimal, native, GPU-accelerated desktop wrapper for managing **Git Worktrees**, **Claude Code sessions**, and **local terminals**.
+Spec revision 2 · 2026-12-22
 
-- **Minimal Wrapper Principle:** Trlui owns the layout, Git worktree orchestration, process lifecycle, and session metadata. All AI agent logic, OAuth subscription authentication, `CLAUDE.md` memory, MCP servers, and tool execution are delegated directly to the local `claude` CLI. All shell sessions are delegated to the system login shell via PTY.
-- **Zero Proprietary Workspace:** Trlui does not move repositories into an app-managed workspace. Users register existing local Git folders. All Trlui configuration and cached transcripts live strictly inside `~/.trlui/`.
-- **Platform Strategy:** **macOS-first** (packaged as `Trlui.app` for Spotlight launching, paired with a `trlui` CLI binary). Built using cross-platform Rust abstractions (`portable-pty`, `tokio`, `interprocess`/`uds`) for best-effort Linux and Windows compilation.
-- **Visual Style:** Light theme only. High-contrast typography, clean borders, low visual noise, and resizable panels throughout.
+## 1. Overview & Design Philosophy
+**Trlui** is a minimal, native, GPU-accelerated desktop wrapper for managing **Git worktrees**, **Claude Code sessions**, and **local terminals**.
+
+- **Minimal Wrapper Principle:** Trlui owns the layout, Git worktree orchestration, process lifecycle, and session metadata. All AI agent logic, subscription authentication, `CLAUDE.md` memory, MCP servers, hooks, and tool execution are delegated to the local `claude` CLI. All shell sessions are delegated to the user's login shell via a PTY.
+- **Zero Proprietary Workspace:** Trlui never moves repositories. Users register existing local Git repositories. Trlui's own configuration and display transcripts live only in `~/.trlui/`. The only things Trlui creates outside `~/.trlui/` are worktrees and branches the user explicitly asks for (§5.3).
+- **Platform Strategy:** **macOS-first** (`Trlui.app` launchable from Spotlight, plus a `trlui` CLI). All dependencies are cross-platform, so Linux and Windows builds are best-effort: they must compile and run, but platform polish (bundling, reveal-in-file-manager, shell command installer) is macOS-only in the MVP.
+- **Visual Style:** Light theme only. High-contrast typography, clean borders, low visual noise, resizable sidebar and composer.
 
 ---
 
 ## 2. Architecture & Tech Stack
 
-| Layer | Technology / Crate | Purpose |
+### 2.1 Toolchain & External Requirements
+| Requirement | Version | Notes |
 | :--- | :--- | :--- |
-| **UI & Rendering** | `gpui` + `gpui-component` (or `gpui-kit`) | GPU-accelerated native views, resizable split panes, modals, inputs, fuzzy lists, and icons. |
-| **Async Runtime** | `tokio` (or GPUI background executor + `smol`) | Non-blocking subprocess execution (`git`, `claude`) and IPC socket listening. |
-| **Claude Engine** | `claude` CLI (`stream-json` mode) | Headless multi-turn JSON event streaming via local subscription auth. |
-| **Terminal Engine** | `portable-pty` + `alacritty_terminal` | Spawning OS login shell PTYs and maintaining VT100/ANSI cell grid state for GPUI rendering. |
-| **Single-Instance IPC** | Unix Domain Socket (`~/.trlui/trlui.sock`) / Windows Named Pipe (`interprocess`) | Routing `trlui <path>` CLI invocations to an already-running GUI window. |
-| **Fuzzy Matching** | `nucleo-matcher` or `fuzzy-matcher` | Fast fuzzy search for discovering existing worktrees on disk. |
-| **Persistence** | `serde` + `serde_json` | Atomic read/write of `~/.trlui/config.json` and local session UI history under `~/.trlui/sessions/`. |
+| Rust | stable **1.100**, edition **2024** | `File::try_lock` (stable since 1.89) is used for the single-instance lock. |
+| Git | **≥ 2.36** | Needed for `rev-parse --path-format=absolute` (2.31) and `worktree list --porcelain -z` (2.36). Checked at startup. |
+| Claude Code CLI | **≥ 2.1.352** | Needed for `--input-format stream-json`, `--session-id`, `--permission-mode`, `--permission-prompts host`. Checked at startup via `claude --version`. |
+
+If Git or `claude` is missing or too old, Trlui shows a persistent banner naming the binary, the version found, and the minimum. Git missing disables all project features; `claude` missing disables only Claude sessions (terminals still work).
+
+### 2.2 Crates
+| Layer | Crate (version) | Purpose |
+| :--- | :--- | :--- |
+| UI & Rendering | `gpui` **0.3.0** | GPU-accelerated native windowing, layout, input, executors. |
+| UI Components | `gpui-component` **1.1.0** (pins `gpui =0.3.0`) | Resizable panels, modals, inputs, lists, menus, tooltips, icons, markdown `TextView`. |
+| Async | `smol` **2.0** (GPUI's executor family) | All async work runs on GPUI's `BackgroundExecutor`; subprocesses use `smol::process`. No `tokio`. |
+| Terminal Engine | `alacritty_terminal` **0.26.0** | PTY spawn (`alacritty_terminal::tty`), PTY I/O event loop, VT parser, and cell grid. Same approach as Zed. |
+| Single-Instance IPC | `interprocess` **2.4** | Local socket: Unix domain socket on macOS/Linux, named pipe on Windows. |
+| Fuzzy Matching | `nucleo-matcher` **0.3.1** | Fuzzy filter in the "Attach Existing Worktree" modal. |
+| File Watching | `notify` **9.0** | Watches each worktree's `HEAD` file to keep branch names live. |
+| Persistence | `serde` **1.0**, `serde_json` **1.0** | `config.json` and transcript JSONL. |
+| IDs & Time | `ulid` **3.0**, `uuid` **1.29** (`v4`), `chrono` **0.4** | Trlui IDs, Claude session UUIDs, RFC 3339 timestamps. |
+| Paths | `dirs` **7.0**, `same-file` **1.0.6**, `which` **8.0** | Home dir; identity-based path comparison; binary lookup on the resolved `PATH`. |
+| Text | `deunicode` **1.6** | ASCII-folding for the branch user prefix (§5.1). |
+| Unix Processes | `nix` **0.32** (`signal`, `process`) | `killpg` for process-group signalling. |
+| Errors & Logs | `anyhow` **1.0**, `thiserror` **2.0**, `tracing` **0.1** | Logs to `~/.trlui/logs/trlui.log` (rotated at 5 MB, 3 files kept). |
+| Bundling | `cargo-bundle` **0.12** (dev tool) | Produces `Trlui.app`. |
+
+### 2.3 Cargo Workspace
+```text
+trlui/
+├── crates/
+│   ├── trlui-core/   # config model, git ops, path resolution, IPC protocol (no gpui)
+│   ├── trlui-app/    # GUI binary (gpui), depends on trlui-core
+│   └── trlui-cli/    # `trlui` CLI binary, depends on trlui-core only (fast startup, no gpui)
+└── scripts/bundle-macos.sh
+```
+
+### 2.4 Threading Model
+- The GPUI main thread owns all UI state: one `AppState` entity holding the config model, plus one entity per session and per terminal.
+- Each Claude process has one background task reading stdout (NDJSON), one reading stderr (kept in a 64 KB ring buffer), and one writer for stdin. Parsed events go to the owning session entity over an async channel.
+- Each terminal uses `alacritty_terminal`'s own PTY event loop thread. Wakeups notify the terminal entity to repaint.
+- `config.json` has a single writer (§10.3). No other code writes the file.
 
 ---
 
-## 3. Application Launch & CLI Routing
+## 3. Startup, Environment & CLI
 
-### 3.1 Launch Modes
-1. **GUI Launch (`Trlui.app` via macOS Spotlight, or `trlui` with no args):**
-   - Acquires the single-instance IPC listener (`~/.trlui/trlui.sock`). If an instance is already running, sends a `FocusWindow` message and exits.
-   - Loads `~/.trlui/config.json`, validates registered projects/worktrees on disk, and restores non-archived Claude sessions in `Idle` state (ready to `--resume`). Terminals are not persisted across app restarts.
-2. **CLI Path Launch (`trlui <path>`):**
-   - Resolves `<path>` to a canonical absolute path (`std::fs::canonicalize`).
-   - If a GUI instance is already running, sends `OpenPath { path }` over IPC, brings the existing `Trlui.app` window to the foreground, and exits `0`.
-   - If no GUI instance is running, boots the GUI window and immediately dispatches `OpenPath { path }`.
+### 3.1 Binaries
+- **GUI:** `Trlui.app/Contents/MacOS/Trlui` (crate `trlui-app`). Launched by Spotlight, Finder, Dock, or `open`.
+- **CLI:** `Trlui.app/Contents/Resources/bin/trlui` (crate `trlui-cli`), symlinked onto the user's `PATH` (§12.2). It never opens a window itself.
 
-### 3.2 `OpenPath` Resolution Algorithm
-Given canonical `<target_path>`:
-1. **Validate Git Context:**
-   - Run `git -C <target_path> rev-parse --git-common-dir` and `git -C <target_path> rev-parse --show-toplevel`.
-   - Resolve the **Main Repository Root** (the parent working tree of the common `.git` directory). If `<target_path>` is not inside a Git repository, display a non-blocking toast error in the UI.
-2. **Resolve or Create Project:**
-   - Search `config.projects` where `project.root_path == main_repo_root`.
-   - **If not found:** Register a new Project with `name = folder_name(main_repo_root)`, `root_path = main_repo_root`, and populate its non-removable main worktree.
-3. **Resolve Worktree & Spawn Session:**
-   - Run `git -C <main_repo_root> worktree list --porcelain` and compare `<toplevel_of_target_path>` against listed worktrees.
-   - **If matched to a non-main worktree:** Ensure that worktree is attached to the project in `config.json`, select it, and create + focus a **new Claude Session** under that worktree.
-   - **If matched to the main worktree OR unrecognized:** Select the project's **main worktree** and create + focus a **new Claude Session** under it.
+### 3.2 GUI Startup Sequence
+1. **Single-instance lock:** open `~/.trlui/trlui.lock` and call `File::try_lock()`. If the lock is held, another GUI is running: connect to the socket, send `focus`, and exit `0`. (On macOS, LaunchServices normally activates the existing app instead; Trlui also handles the reopen event by focusing its window.)
+2. **IPC listener:** while holding the lock, delete any leftover `~/.trlui/trlui.sock` (it is stale by definition) and bind a new listener. If the socket path exceeds the OS limit (104 bytes on macOS), use `$TMPDIR/trlui-<uid>.sock` instead and write that path to `~/.trlui/trlui.sockpath`.
+3. **Window:** open the window with persisted bounds. If the bounds don't fit a connected display, use the default (1280×820, centered). Minimum window size is 900×600.
+4. **Config:** load `~/.trlui/config.json` (§10). The sidebar renders immediately from config.
+5. **Environment resolution (background):** resolve the user's login environment (§3.3), then check Git and `claude` versions (§2.1). Git and Claude operations queue until this finishes. Terminals can start immediately and get the resolved environment once it is available.
+6. **Validation:** for each project and worktree, check it on disk (§4.4) and start `HEAD` watchers (§5.6).
+7. **Restore:** non-archived sessions appear in `Idle` with their cached transcripts available. No Claude processes start until the user sends a prompt. Terminals are not restored.
 
----
+### 3.3 Login Environment Resolution
+Apps launched by LaunchServices don't inherit the user's shell `PATH`, so `claude` (often in `~/.local/bin` or under a Node version manager), `git`, and the environment MCP servers need would be missing.
+- Run `$SHELL -l -i -c 'printf "\0__TRLUI_ENV__\0"; env -0'` with stdin set to `/dev/null` and a 10 s timeout. Parse the NUL-separated pairs after the marker. `$SHELL` comes from the process environment, then from the passwd entry, then defaults to `/bin/zsh` on macOS and `/bin/sh` on Linux.
+- If that fails or times out, use the process environment with `/opt/homebrew/bin:/usr/local/bin:~/.local/bin` added to the front of `PATH`, and log a warning.
+- On Windows, skip this and use the process environment.
+- Every Git, Claude, and terminal subprocess uses this environment. `git` and `claude` are looked up on its `PATH` with `which`, unless `defaults.git_path` or `defaults.claude_path` is set.
 
-## 4. Git & Worktree Mechanics
+### 3.4 CLI Behaviour (`trlui [path]`)
+1. **Argument:** with no path, the request is `focus`. With a path, canonicalize it (`std::fs::canonicalize`). If the path doesn't exist, print `trlui: <path>: no such file or directory` to stderr and exit `1`.
+2. **Pre-check:** run `git -C <path> rev-parse --show-toplevel`. If it fails, print `trlui: <path> is not inside a Git working tree` and exit `1`. (Bare repositories are not supported; §14.)
+3. **Connect:** connect to the socket (path from §3.2 step 2).
+   - **Connected:** send the request (§3.5), wait up to 10 s for the response, print `error` to stderr if `ok` is false, and exit `0` or `1` accordingly.
+   - **Not connected:** launch the GUI detached:
+     - macOS: `open -a <bundle>`, where `<bundle>` is three levels up from the canonicalized `current_exe()`.
+     - Unbundled dev build, Linux, Windows: spawn the sibling `trlui-app` binary detached (`setsid` on Unix, `DETACHED_PROCESS` on Windows).
+     
+     Then poll the socket every 100 ms for up to 15 s and continue as above. On timeout, print `trlui: timed out waiting for Trlui to start` and exit `1`.
 
-### 4.1 User Prefix Detection (`<user>/<feature>`)
-When creating branches, `<user>` is resolved in this order:
-1. Explicit override in `~/.trlui/config.json` (`defaults.branch_user_prefix`), if non-null.
-2. `git -C <repo_root> config user.name` -> trimmed, lowercased, whitespace/special-chars collapsed to single hyphens (e.g., `"Gregory Chris"` -> `"gregory-chris"`).
-3. Environment variable `$USER` (or `$USERNAME` on Windows), sanitized the same way.
-
-### 4.2 Default Branch Detection
-For a given repository, the default branch (`<default_branch>`, e.g., `main` or `master`) is detected via:
-1. `git -C <repo_root> symbolic-ref refs/remotes/origin/HEAD` (stripping `refs/remotes/origin/`).
-2. Fallback if no remote `HEAD` is set: check local refs for `main`, then `master`, then the primary worktree's checked-out branch.
-
-### 4.3 Creating a New Worktree (`+` -> Create New Worktree)
-Input from user: `<feature-name>` (validated/sanitized as a valid Git ref slug, e.g., `my-feature`).
-1. **Compute Paths & Names:**
-   - `worktrees_container` = `<parent_of_repo_root>/<repo_folder_name>.worktrees`
-   - `worktree_path` = `<worktrees_container>/<feature-name>` (e.g., `~/dev/hibob` -> `~/dev/hibob.worktrees/my-feature`)
-   - `branch_name` = `<user>/<feature-name>` (e.g., `gregory-chris/my-feature`)
-2. **Fetch Latest Default Branch:**
-   - Show a loading spinner in the modal ("Fetching latest from origin...").
-   - If `origin` remote exists, execute: `git -C <repo_root> fetch origin <default_branch>`.
-   - Base ref is `origin/<default_branch>` (if remote exists and fetch succeeded; if offline or local-only repo, warn user or fall back to local `<default_branch>`).
-3. **Create Worktree & Branch:**
-   - Ensure `worktrees_container` directory exists (`std::fs::create_dir_all`).
-   - Execute: `git -C <repo_root> worktree add -b <branch_name> <worktree_path> <base_ref>`.
-4. **Register & Focus:**
-   - Add the worktree to the project in `config.json` and automatically spawn an initial Claude Session inside it.
-
-### 4.4 Discovering Existing Worktrees (`+` -> Find Existing Worktree)
-1. Execute `git -C <repo_root> worktree list --porcelain`.
-2. Filter out worktrees already visible under the project in the sidebar.
-3. Present a fuzzy-searchable modal list displaying `<branch_name>` and `<worktree_path>`.
-4. Selecting an entry attaches it to the project's sidebar list in `config.json`.
-
-### 4.5 Deleting a Worktree
-- **Constraint:** The main worktree (`is_main == true`) has no delete button and cannot be deleted.
-- **Confirmation Modal:** Displays the exact directory path (`~/dev/hibob.worktrees/my-feature`) and branch name (`gregory-chris/my-feature`), warning that uncommitted changes, the folder, the branch, and active terminals/sessions under it will be removed.
-- **Execution Order:**
-  1. Terminate any active Claude subprocesses and PTY terminals belonging to that worktree.
-  2. Execute `git -C <repo_root> worktree remove --force <worktree_path>`. (If leftover untracked directories remain on disk, clean up `<worktree_path>` safely after verifying it resides inside `*.worktrees/` or matches the exact registered worktree path).
-  3. Execute `git -C <repo_root> branch -D <branch_name>`.
-  4. Execute `git -C <repo_root> worktree prune`.
-  5. Remove the worktree entry from `config.json`.
+### 3.5 IPC Protocol
+Newline-delimited JSON with one request and one response per connection.
+```json
+{"v":1,"type":"focus"}
+{"v":1,"type":"open_path","path":"/Users/gregory/dev/hibob.worktrees/my-feature"}
+```
+Response: `{"ok":true}` or `{"ok":false,"error":"<human-readable message>"}`. For `open_path`, the GUI responds after §4.1 succeeds or fails, then brings its window to the front. A message with an unknown `v` or `type` gets `ok:false`.
 
 ---
 
-## 5. UI Layout & Interaction Design
+## 4. Projects & Path Resolution
 
-### 5.1 Window & Resizable Panes
-- **Light Theme Palette (Reference Tokens):**
-  - App Background / Main Surface: `#FFFFFF`
-  - Sidebar / Chrome Surface: `#F7F7F8`
-  - Subtle Borders / Dividers: `#E4E4E7`
-  - Primary Text: `#18181B` | Muted Text: `#71717A`
-  - Accent / Selection: `#EEF2FF` background with `#4F46E5` indicator
-- **Resizable Split Panels:**
-  - Drag handle (`4px` hit target, `1px` visual border) between Left Sidebar (`min: 220px`, `default: 280px`, `max: 520px`) and Main Content Panel.
-  - Any secondary internal panels (e.g., expanded tool output drawers or prompt input height) must also support drag-resizing. Panel sizes persist to `config.json`.
+### 4.1 `OpenPath` Resolution
+Input: a canonical `<target>` and a flag `create_session` (true for CLI `open_path`, false for Add Project).
+1. **Git context:** run `git -C <target> rev-parse --path-format=absolute --show-toplevel`. If it fails, show the error toast `"<target> is not inside a Git working tree"` and stop.
+2. **Worktree list:** run `git -C <toplevel> worktree list --porcelain -z` and parse the records. The **first record is always the main worktree**. Skip records marked `prunable`. If the first record is `bare`, show `"Bare repositories are not supported"` and stop.
+3. **Match:** find the record whose path is the same directory as `<toplevel>`. Compare with `same_file::is_same_file`, which uses device and inode identity and so handles symlinks, `/private` aliases, and case-insensitive file systems. If nothing matches (shouldn't happen), use the main worktree and log a warning.
+4. **Project:** find the project whose `root_path` is the same directory as the main worktree path (`is_same_file`). If there isn't one, register a new project: `name = folder_name(main_path)`, `root_path = main_path`, one worktree entry with `is_main: true`, `created_by_trlui: false`.
+5. **Worktree:** if the matched record is a linked worktree not yet in the project, attach it (`created_by_trlui: false`). Select it in the sidebar and expand the project.
+6. **Session (only if `create_session`):** if the worktree has a non-archived session with no messages yet, focus it. Otherwise create a new empty session (§6.1) and focus its composer.
 
-### 5.2 Left Sidebar Hierarchy
+Nested repositories and submodules work without special handling: `--show-toplevel` returns the innermost repository, and its worktree list begins with its own main worktree.
+
+### 4.2 Add Project
+`[ + Add Project ]` opens the native folder picker (`cx.prompt_for_paths`, directories only), then runs §4.1 with `create_session = false`. If the project already exists, Trlui selects it.
+
+### 4.3 Remove Project
+`⋯ → Remove Project from Trlui` opens a confirmation modal. If anything is running under the project, the modal lists the running sessions and terminals. On confirm, Trlui stops every process in the project (§11.1), deletes the project's transcript files in `~/.trlui/sessions/`, and removes the project from config. Nothing in the repository is touched.
+
+### 4.4 On-Disk Validation
+At startup and on app activation, check each worktree path:
+- **Path missing, or no longer listed** by `git worktree list` for its project: show the node greyed out with a **Missing** label. Its sessions keep their transcripts but can't send prompts and can't start terminals. Hover actions are **Remove from Trlui** (drops the config entry and its transcripts) and **Prune** (`git worktree prune`, then remove from Trlui).
+- **Main worktree missing:** the whole project is shown as Missing, and the only action is **Remove Project from Trlui**.
+
+---
+
+## 5. Git & Worktree Mechanics
+All commands run with the resolved environment (§3.3), `GIT_TERMINAL_PROMPT=0`, and a timeout: 60 s for network commands, 15 s for everything else. stderr is captured and shown on failure.
+
+### 5.1 Branch User Prefix (`<user>/<feature>`)
+`<user>` comes from the first of these that is non-empty after sanitizing:
+1. `defaults.branch_user_prefix` in config.
+2. `git -C <repo_root> config user.name`.
+3. `$USER` (`$USERNAME` on Windows).
+4. The literal `user`.
+
+**Sanitize:** ASCII-fold with `deunicode`, lowercase, replace every run of characters outside `[a-z0-9]` with one `-`, and trim leading and trailing `-`. For example, `"Grégory Chris"` becomes `"gregory-chris"`.
+
+### 5.2 Base Remote & Default Branch
+**Base remote:** the project's `base_remote` if set. Otherwise `origin` if it exists (`git remote`), or the single remote if there is exactly one. Otherwise there is no remote and the project is treated as local-only.
+
+**Default branch** (`<default_branch>`), first match wins:
+1. The project's `default_branch` override.
+2. `git symbolic-ref --short refs/remotes/<remote>/HEAD`, with the `<remote>/` prefix stripped.
+3. If a remote exists: `git ls-remote --symref <remote> HEAD`, parsing `ref: refs/heads/<name>`. This is read-only and runs inside the creation modal.
+4. `git config init.defaultBranch`, if that local branch exists.
+5. The local branch `main`, then `master`.
+6. Otherwise, fail with: *"Couldn't determine the default branch. Set `default_branch` for this project in config.json."*
+
+### 5.3 Creating a New Worktree (`+` → New Worktree…)
+**Input:** `<feature-name>`. As the user types, whitespace becomes `-`. Valid names match `^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`, don't end in `.lock`, and don't contain `..`. Slashes aren't allowed, so worktree folders stay flat.
+
+1. **Compute:**
+   - `worktrees_container = <parent_of_main>/<main_folder_name>.worktrees`
+   - `worktree_path = <worktrees_container>/<feature-name>`, e.g. `~/dev/hibob` gives `~/dev/hibob.worktrees/my-feature`
+   - `branch_name = <user>/<feature-name>`, e.g. `gregory-chris/my-feature`
+2. **Pre-checks.** Each failure is shown inline in the modal:
+   - `git check-ref-format --branch <branch_name>` must succeed.
+   - `worktree_path` must not exist.
+   - `refs/heads/<user>` must not exist (`git show-ref --verify --quiet`). If it does, Git can't create `<user>/…` because the name is already a branch. The error suggests setting `branch_user_prefix`.
+   - If `refs/heads/<branch_name>` already exists, offer **Use existing branch**, which checks out that branch in the new worktree (`git worktree add <worktree_path> <branch_name>`, no `-b`). The worktree still gets `created_by_trlui: true`, but the branch is recorded as not owned (§5.5).
+3. **Fetch.** The modal shows a spinner with "Fetching latest from `<remote>`…" and a Cancel button.
+   - With a remote: `git -C <main> fetch <remote> <default_branch>`. On success, `base_ref = refs/remotes/<remote>/<default_branch>`. On failure or timeout, show the stderr with **Use local `<default_branch>`** and **Cancel**.
+   - Local-only: `base_ref = refs/heads/<default_branch>`, no prompt.
+   - If the chosen `base_ref` doesn't exist, show an error.
+4. **Create:**
+   - `std::fs::create_dir_all(worktrees_container)`
+   - `git -C <main> worktree add --no-track -b <branch_name> <worktree_path> <base_ref>`
+
+   `--no-track` stops the new branch from tracking the default branch. The upstream is set when the user first pushes.
+5. **Register:** add the worktree with `created_by_trlui: true` and `owns_branch: true` (`false` if **Use existing branch** was chosen). Select it, create an empty session (§6.1), and focus the composer.
+
+### 5.4 Attaching Existing Worktrees (`+` → Attach Existing Worktree…)
+1. Run `git -C <main> worktree list --porcelain -z`.
+2. Exclude the main worktree, `prunable` and `bare` records, and worktrees already in the project.
+3. Show a fuzzy-searchable list (`nucleo-matcher` over branch and path). Each row shows the branch, or `(detached at <short-sha>)`, the tilde-shortened path, and a 🔒 for locked worktrees.
+4. Selecting a row attaches the worktree with `created_by_trlui: false` and `owns_branch: false`.
+
+### 5.5 Deleting a Worktree
+- **Constraint:** the main worktree has no delete action.
+- **Confirmation modal** shows:
+  - the full path and the current branch;
+  - the uncommitted change count (`git -C <wt> status --porcelain | wc -l`);
+  - the unpushed commit count: `git rev-list --count @{u}..HEAD` if an upstream exists, otherwise `git rev-list --count HEAD --not --remotes`;
+  - the number of running sessions and terminals.
+
+  It warns that the folder, uncommitted changes, and the sessions and terminals under it will be removed.
+- **Checkbox "Also delete branch `<branch>`":**
+  - Checked by default only when `owns_branch` is true.
+  - Disabled when HEAD is detached, when the branch is the project's default branch, or when the branch is checked out in another worktree.
+  - If the branch has unpushed commits, the label adds "(N unpushed commits will be lost)".
+- **Execution order.** Any step that fails aborts the rest, shows stderr, and leaves the config entry in place, except where noted:
+  1. Stop every Claude process and terminal under the worktree (§11.1).
+  2. `git -C <main> worktree remove --force <path>`. If the worktree is locked, show its lock reason and require a second confirmation (**Unlock and Delete**), then run `worktree remove --force --force <path>`.
+  3. If `<path>` still exists after step 2, delete it only when it lies strictly inside this project's `<main>.worktrees/` container **and** `created_by_trlui` is true. Otherwise leave it, and say so in a warning toast.
+  4. If the checkbox is checked, run `git -C <main> branch -D <branch>`. A failure here only shows a warning toast and the remaining steps still run.
+  5. `git -C <main> worktree prune`.
+  6. Delete the worktree's transcript files and remove its config entry.
+
+### 5.6 Live Branch Names
+Branch names are not stored in config; they are read from Git:
+- **Read:** `git -C <wt> symbolic-ref --short -q HEAD`. For a detached HEAD, show `(detached) <short-sha>` instead.
+- **Refresh triggers:**
+  - at startup;
+  - when the file at `git -C <wt> rev-parse --path-format=absolute --git-path HEAD` changes (`notify` watcher, debounced 200 ms);
+  - on app activation;
+  - after every Claude turn.
+
+---
+
+## 6. Sessions & Terminals (Domain Model)
+
+### 6.1 Claude Session Lifecycle
+- **Create:** a UI-only record with `title = "New Session"`, a new `id` (`sess_` + ULID), a new `claude_session_id` (UUID v4), and `claude_session_started: false`. No process starts.
+- **First prompt:** start the session's Claude process (§8.1). When the first prompt is sent, if `title_is_custom` is false, set the title from it: first non-empty line, markdown markers removed, whitespace collapsed, cut to 45 characters on a word boundary, with `…` added if cut.
+- **Process lifetime:** the process stays alive between turns. After `defaults.claude_idle_timeout_minutes` (default 30) with no turn running, Trlui closes its stdin so it exits cleanly. The next prompt starts a new process with `--resume`.
+- **Rename:** double-click or context menu **Rename**. Sets `title_is_custom: true`.
+- **Archive:** context menu or the hover archive icon. Stops the process (§11.1) and sets `archived: true`.
+- **Unarchive:** sets `archived: false`. The session goes back into the active list in `created_at` order.
+- **Delete Permanently:** only for archived sessions, after confirmation. Removes the config entry and `~/.trlui/sessions/<id>.jsonl`. Claude Code's own transcript under `~/.claude/` is left alone.
+
+### 6.2 Claude Session Status
+| Status | Indicator | Meaning | Entered when | Left when |
+| :--- | :--- | :--- | :--- | :--- |
+| `Idle` | `●` muted grey `#A1A1AA` | Ready for a prompt | Turn ended successfully or was interrupted; app start | Prompt sent |
+| `Running` | `◉` accent `#4F46E5`, pulsing | Turn in progress | Prompt sent; a pending question or permission request answered | `result` event, interrupt finished, process exit, or a question or permission request arrives |
+| `Waiting` | `◐` amber `#D97706` | Claude needs the user | `control_request` with `subtype: can_use_tool` arrives (§8.4) | User answers, or Stop |
+| `Error` | `✕` red `#DC2626` | Last turn failed | `result.is_error == true`, process exited unexpectedly, or spawn failed | Next prompt sent |
+
+Status isn't persisted; every session restores as `Idle`. A session restored after a crash during a turn (its transcript ends without `turn_end`) gets an "Interrupted" divider added when it loads.
+
+### 6.3 Terminal Lifecycle
+- **Create:** `+>_` or `Cmd+T`. The title is `<shell_name> (N)`, where N is the smallest positive integer not used by a live terminal in that worktree.
+- **Rename:** double-click or context menu.
+- **Shell exits:** the item stays, greyed out, and the view shows `[Process exited with code X]` with a **Restart** button.
+- **Close:** the hover `×`. If the shell is still running, Trlui asks for confirmation, then terminates it (§11.1).
+- Terminals are never persisted and don't survive an app restart.
+
+### 6.4 Concurrency
+Any number of sessions and terminals can run at the same time, including several sessions in one worktree. Trlui does no file-level coordination between them (§14).
+
+---
+
+## 7. UI Layout & Interaction Design
+
+### 7.1 Theme Tokens
+| Token | Value |
+| :--- | :--- |
+| Main surface | `#FFFFFF` |
+| Sidebar / chrome surface | `#F7F7F8` |
+| Borders / dividers | `#E4E4E7` |
+| Primary text / muted text | `#18181B` / `#71717A` |
+| Selection background / indicator | `#EEF2FF` / `#4F46E5` |
+| Status: idle / running / waiting / error | `#A1A1AA` / `#4F46E5` / `#D97706` / `#DC2626` |
+| UI font / monospace font | System UI font 13 px / SF Mono → JetBrains Mono → Menlo, 12 px |
+
+### 7.2 Resizable Panels
+There are exactly two resizable panels, and both sizes persist in `config.ui`:
+- **Sidebar:** between the left sidebar and the main panel. The drag handle has a 4 px hit target and a 1 px visible border. Width is min 220, default 280, max 520 px. The main panel keeps at least 480 px. `Cmd+B` toggles the sidebar (`ui.sidebar_visible`).
+- **Composer:** the boundary between transcript and composer. Height is min 64, default 96, max 50% of the main panel.
+
+### 7.3 Left Sidebar
 ```text
 [ + Add Project ]
-▼ hibob                                    [+] [⋯]
-  ▼ main (~/dev/hibob)                     [+✦] [+>_]
-      ✦ Fix flaky webhook test             ● Idle
+▼ hibob                                        [+] [⋯]
+  ▼ main                                       [+✦] [+>_]
+    ~/dev/hibob
+      ✦ Fix flaky webhook test                 ● Idle
       >_ zsh (1)
-  ▼ gregory-chris/my-feature               [+✦] [+>_] [🗑]
-    (~/dev/hibob.worktrees/my-feature)
-      ✦ Design auth middleware             ◉ Running
-      ✦ Update API schema                  ◐ Waiting
+  ▼ gregory-chris/my-feature                   [+✦] [+>_] [🗑]
+    ~/dev/hibob.worktrees/my-feature
+      ✦ Design auth middleware                 ◉ Running
+      ✦ Update API schema                      ◐ Waiting
       >_ zsh (1)
-    ▸ Archived (2)
+      ▸ Archived (2)
 ```
-- **Project Header:**
-  - Shows display name (double-click or `⋯ -> Rename` to rename in `config.json`; never renames the disk folder).
-  - `+` icon opens a quick action menu: **New Worktree...** | **Attach Existing Worktree...** (fuzzy finder).
-  - `⋯` menu allows **Rename Project** or **Remove Project from Trlui** (unregisters from `config.json` without touching disk files).
-- **Worktree Node:**
-  - Line 1: **Branch name** (bold/medium weight) + quick action icons on hover (`+✦` New Claude Session, `+>_` New Terminal, `🗑` Delete Worktree—hidden on main worktree).
-  - Line 2: **Working directory** (tilde-shortened path, e.g., `~/dev/hibob.worktrees/my-feature`, full path tooltip on hover).
-- **Session & Terminal Items:**
-  - **Icon:** Distinct icon immediately left of the title (`✦` / chat icon for Claude Session, `>_` terminal icon for Terminal).
-  - **Title:**
-    - *Claude Session:* Defaults to `"New Session"` until the user sends the first prompt, then auto-titles from the first prompt (first line, trimmed to ~45 characters, stripping markdown/newlines). Supports inline **Rename** via double-click or right-click menu.
-    - *Terminal:* Defaults to `<shell_name> (N)` (e.g., `zsh (1)`), also renameable.
-  - **Status Indicator (Claude Sessions):**
-    - `◉ Running` (Blue/Animated pulse): Subprocess active, streaming text or running tools.
-    - `◐ Waiting` (Amber): Subprocess paused waiting on user answer/input (e.g., `AskUserQuestion` event or prompt hook).
-    - `● Idle` (Muted gray / Subtle green): Turn finished cleanly, ready for follow-up prompt.
-    - `✕ Error` (Red): Last CLI invocation exited non-zero (clears on next turn).
-- **Archiving Sessions (Clean & Non-Intrusive):**
-  - Right-clicking a session (or clicking an archive icon on hover) marks `archived: true` (stopping any running process first).
-  - **Hidden by default:** Archived sessions disappear from the active list.
-  - **Simple Discovery:** When a worktree has `>= 1` archived session, a subtle, muted collapsible row `▸ Archived (N)` appears at the bottom of that worktree's item list (or a small archive toggle button in the worktree hover bar). Expanding it reveals archived sessions with **Unarchive** (clicking or restoring resumes normal view) and **Delete Permanently** actions.
+- **Project header:**
+  - Shows the display name. Double-click or `⋯ → Rename Project` changes only `name` in config, never the folder.
+  - `+` opens **New Worktree…** and **Attach Existing Worktree…**.
+  - `⋯` opens **Rename Project** and **Remove Project from Trlui**.
+  - Projects appear in the order they were added.
+- **Worktree node.** Each worktree takes two lines:
+  - Line 1: the live branch name (§5.6), medium weight.
+  - Line 2: the tilde-shortened path, muted, with the full path in a tooltip.
 
-### 5.3 Main Panel: Claude Chat View
-1. **Transcript Viewport:**
-   - Virtualized or smooth-scrolling message list.
-   - **User Bubbles:** Clean subtle gray/indigo card aligned top-right or full-width distinct block.
-   - **Assistant Blocks:** Markdown rendering (headings, bold/italic, lists, fenced code blocks with copy button).
-   - **Tool Call Cards:** Compact, single-line collapsible disclosures (e.g., `▸ Read src/auth.rs`, `▸ Bash: cargo check`, `▸ Edit src/main.rs (+14 -3)`). Clicking expands raw tool input/output.
-2. **Resizable Composer:**
-   - Multi-line text input (`Enter` to send, `Shift+Enter` for newline).
-   - While `Running`: Displays a **Stop** button (sends `SIGINT` to the active `claude` child process).
-3. **Session Bottom Status Bar:**
-   - Fixed `28px` height bar at the bottom of the session view (`#F7F7F8` background, `#E4E4E7` top border, `12px` muted monospace/sans text).
-   - Metrics separated by subtle spacing, each rendered as **`[Icon] [Data]`**:
-     - `⇅ 18.4k in / 4.2k out` — Cumulative session input & output tokens (hover tooltip shows cache read/write breakdown).
-     - `⏱ 12m 08s` — Active session uptime (elapsed time since session opened in current run, or cumulative turn duration).
-     - `📁 ~/dev/hibob.worktrees/my-feature` — Working directory (click to copy path or reveal in Finder).
-     - `⎇ gregory-chris/my-feature` — Current Git branch.
-     - `✦ claude-sonnet-4-5` (or active model ID reported by `system/init` event).
-     - `💲 $0.14` *(optional, shown only if `total_cost_usd` is non-zero in CLI result JSON)*.
+  The action icons (`+✦` new session, `+>_` new terminal, `🗑` delete) appear on hover, when the node is selected, or when it has keyboard focus. `🗑` is never shown on the main worktree. The main worktree is listed first, then linked worktrees in the order they were attached.
+- **Items** under a worktree, in order:
+  1. Sessions (by `created_at`)
+  2. Terminals (by creation time)
+  3. The archived row
 
-### 5.4 Main Panel: Terminal View
-- Renders the `alacritty_terminal` grid directly onto a GPUI canvas/element using a crisp monospace font (e.g., SF Mono / JetBrains Mono / Menlo fallback).
-- Supports keyboard input, copy/paste (`Cmd+C` / `Cmd+V`), scrollback buffer, mouse selection, and dynamic PTY resize (`portable_pty::MasterPty::resize`) whenever the GPUI pane dimensions change.
-- Bottom status strip (optional minimal mirror): `📁 <cwd>` and `⎇ <branch>` + shell PID/status.
+  Each item shows its icon (`✦` session, `>_` terminal), its title, and for sessions the status indicator (§6.2). The hover `×` closes terminals; the hover archive icon archives sessions.
+- **Archived row:** `▸ Archived (N)` appears only when N ≥ 1. It is muted and collapsible, and its expanded state persists as `show_archived`. Expanded rows have **Unarchive** and **Delete Permanently** actions.
+- **Selection:** clicking a session or terminal shows it in the main panel. Clicking a worktree node selects that worktree as the target for `Cmd+N` and `Cmd+T`, without changing the main panel.
 
----
+### 7.4 Main Panel: Claude Chat View
+1. **Transcript (virtualized list):**
+   - **User messages:** full-width blocks on a `#F4F4F5` background.
+   - **Assistant messages:** markdown via `gpui-component`'s `TextView`. Fenced code blocks have a copy button.
+   - **Tool call cards:** a single collapsible line per tool call, expanding inline to show raw input and output. Output in the card is truncated to 64 KB with a "truncated" note. The collapsed line depends on the tool:
 
-## 6. Claude CLI Integration Protocol
+     | Tool | Collapsed line |
+     | :--- | :--- |
+     | `Read`, `Write` | `▸ <Tool> <relative path>` |
+     | `Edit` | `▸ Edit <path> (+A −R)`, with line counts from `new_string` and `old_string` |
+     | `Bash` | `▸ Bash: <first line of command>` |
+     | `Grep`, `Glob` | `▸ <Tool> <pattern>` |
+     | Anything else | `▸ <tool name>` |
 
-### 6.1 Command Invocation
-- **First Turn (before `session_id` is known):**
-  ```bash
-  claude -p "<user_prompt>" \
-    --output-format stream-json \
-    --verbose \
-    --include-partial-messages \
-    --dangerously-skip-permissions
-  ```
-  Executed with `.current_dir(worktree.path)`. Note: Do **not** pass `--bare`, so `claude` uses the user's existing subscription keychain/OAuth, `~/.claude` config, MCP servers, and `CLAUDE.md`.
-- **Subsequent Turns:**
-  ```bash
-  claude -p "<user_prompt>" \
-    --resume "<claude_session_id>" \
-    --output-format stream-json \
-    --verbose \
-    --include-partial-messages \
-    --dangerously-skip-permissions
-  ```
+     A failed tool result shows the card's icon in red. Messages from subagents (`parent_tool_use_id` set) appear inside the parent `Task` card, not in the main transcript.
+   - **Question / permission cards** are interactive (§8.4).
+   - **Error cards:** the error text, the last 4 KB of stderr, and hints for known cases: not logged in, bypass mode disabled by policy (§8.6).
+   - **Dividers:** "Interrupted" and "Session resumed".
+   - **Scrolling:** the view auto-scrolls while it is at the bottom; scrolling up pauses auto-scroll.
+2. **Composer** (resizable, §7.2):
+   - Multi-line text input. `Enter` sends and `Shift+Enter` inserts a newline.
+   - While `Running`, the send button becomes **Stop** (`Cmd+.` does the same) and `Enter` does nothing. Typed text is kept.
+   - While `Waiting`, the composer is disabled and the user answers in the card.
+   - If the worktree is Missing or `claude` is unavailable, the composer is disabled and explains why.
+3. **Status bar:** a fixed 28 px bar with a `#F7F7F8` background, a `#E4E4E7` top border, and 12 px muted text. Each metric is `[Icon] [Data]`:
+   - `⇅ 18.4k in / 4.2k out`: cumulative tokens across all turns. "in" is the sum of `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`; the tooltip shows the breakdown and the number of turns.
+   - `⏱ 12m 08s`: cumulative Claude working time, the sum of each turn's `duration_ms`.
+   - `📁 ~/dev/hibob.worktrees/my-feature`: click copies the full path; `Cmd`+click reveals it in Finder.
+   - `⎇ gregory-chris/my-feature`: the live branch.
+   - `✦ <model>`: the model from the most recent `system/init` event.
+   - `💲 ~$0.14 est.`: shown only when `ui.show_cost_estimate` is true. The CLI reports an estimated cost even under a subscription, so it is off by default.
 
-### 6.2 `stream-json` Parsing & State Mapping
-Read `stdout` line-by-line (newline-delimited JSON) on a background task and forward typed events over an async channel to the GPUI entity owning that session:
-- `type == "system"` (`subtype == "init"`): Extract `session_id`, `model`, and available tools. Persist `claude_session_id` to `config.json` immediately.
-- `type == "assistant"` / `stream_event`: Append text deltas and tool-use blocks (`tool_use`) to the active message in the transcript. State = `Running`.
-- `type == "user"` (tool results emitted by CLI): Attach tool output (`tool_result`) to the matching `tool_use` card by `tool_use_id`.
-- Interactive Question / Elicitation detection: If a tool-use event invokes user-question prompting or pauses waiting on stdin, transition status to `Waiting`.
-- `type == "result"`: Extract `usage` (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`), `duration_ms`, and `total_cost_usd`. Accumulate token metrics for the bottom bar, persist transcript snapshot to `~/.trlui/sessions/<internal_id>.json`, and transition status to `Idle` (or `Error` if `is_error == true`).
+### 7.5 Main Panel: Terminal View
+- Renders the `alacritty_terminal` grid on a GPUI canvas in the monospace font, with 10,000 lines of scrollback.
+- **Input:** all keys are passed through, including `Ctrl+C`, which sends `ETX`. `Cmd+C` copies the selection, or does nothing if nothing is selected. `Cmd+V` pastes, using bracketed paste if the shell has enabled it. Mouse selection and scroll-wheel scrollback are supported, and mouse events are forwarded when the app enables mouse mode.
+- **Resize:** whenever the pane size changes, compute rows and columns from the cell size and resize the PTY.
+- **Status bar:** the same 28 px bar as §7.4, with `📁 <worktree path>`, `⎇ <branch>`, and `PID <n>` or `exited <code>`.
 
-### 6.3 Transcript Caching for UI Continuity
-While Claude Code persists its own internal conversation context for `--resume`, Trlui caches a lightweight display transcript in `~/.trlui/sessions/<internal_session_uuid>.json` so that when the user quits and reopens Trlui, clicking an existing session immediately renders the previous chat bubbles, tool cards, and cumulative token counts.
+### 7.6 Keyboard Shortcuts
+| Shortcut | Action |
+| :--- | :--- |
+| `Cmd+N` | New Claude session in the target worktree (the selected item's worktree, or the selected worktree node). Disabled when there is no target. |
+| `Cmd+T` | New terminal in the target worktree. |
+| `Cmd+B` | Toggle the sidebar. |
+| `Cmd+.` | Stop the running Claude turn. |
+| `Cmd+W` / `Cmd+Q` | Close the window / quit. Trlui is single-window, so closing the window quits through §11.2. |
 
 ---
 
-## 7. Persistence & File Layout (`~/.trlui/`)
+## 8. Claude CLI Integration Protocol
+Trlui speaks the CLI's bidirectional stream-json protocol, the same control protocol the official Claude Agent SDKs use. §15 lists the message shapes to check against the pinned CLI version.
 
+### 8.1 Process Invocation
+One long-running process per active session, started on the first prompt after creation, idle exit, stop, or app restart:
+```bash
+claude -p \
+  --input-format stream-json \
+  --output-format stream-json \
+  --verbose \
+  --include-partial-messages \
+  --permission-mode <defaults.permission_mode> \
+  --permission-prompts host \
+  --session-id <claude_session_id>    # when claude_session_started == false
+  # or: --resume <claude_session_id>  # when claude_session_started == true
+```
+- **Process settings:**
+  - `current_dir`: the worktree path.
+  - Environment: the resolved login environment (§3.3).
+  - stdin, stdout, and stderr are piped.
+  - Unix: `process_group(0)`, so Stop and Kill reach every tool subprocess.
+- **No `--bare`:** the CLI uses the user's subscription login, `~/.claude` settings, MCP servers, hooks, and `CLAUDE.md`.
+- **`--permission-prompts host`:** permission requests and user questions come to Trlui over the control protocol (§8.4) instead of being denied silently.
+- **`defaults.permission_mode`:** one of `bypassPermissions` (default), `acceptEdits`, `auto`, `manual`, `dontAsk`, or `plan`.
+- **Handshake:** right after spawn, Trlui sends `{"type":"control_request","request_id":"trlui-<n>","request":{"subtype":"initialize"}}` and waits for the matching `control_response`, with a 10 s timeout that counts as a spawn failure.
+- **Prompts** go to stdin as a single line, never as a command-line argument:
+  ```json
+  {"type":"user","message":{"role":"user","content":[{"type":"text","text":"<prompt>"}]},"parent_tool_use_id":null,"session_id":"<claude_session_id>"}
+  ```
+
+### 8.2 Session Identity
+- Trlui generates `claude_session_id` when the session is created and passes it with `--session-id` on the first spawn.
+- When the first `system/init` event arrives, set `claude_session_started: true` and persist.
+- Every `system/init` event carries a `session_id`. If it differs from the stored value (for example, the CLI made a copy because the session was already running elsewhere), replace the stored value and add a "Session resumed" divider. Later `--resume` calls always use the latest stored ID.
+
+### 8.3 Output Parsing & State Mapping
+Read stdout line by line on a background task. Unparseable lines are logged and skipped. Event handling:
+- **`system` / `init`:** record `model` and the session ID (§8.2).
+- **`stream_event`:**
+  - `message_start` opens a temporary assistant message.
+  - `content_block_delta` with `text_delta` appends to the temporary text block.
+  - Other stream events are ignored.
+  - Deltas only update the temporary message; they are never written to the transcript.
+- **`assistant`:** the complete message. It **replaces** the temporary message that has the same `message.id`, or is appended if none exists. Its `text` blocks become the final markdown; its `tool_use` blocks become tool cards keyed by `id`. The finalized message is written to the transcript (§10.2).
+- **`user`, CLI-emitted:** `tool_result` blocks attach to the matching card by `tool_use_id`, marked as an error when `is_error` is set. Written to the transcript.
+- **`control_request` / `can_use_tool`:** see §8.4.
+- **`control_cancel_request`:** remove the pending card with that `request_id` and go back to `Running`.
+- **`result`** ends the turn:
+  - Read `usage` (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`), `duration_ms`, and `total_cost_usd`.
+  - Add them to `stats` (values are per turn, §15) and write a `turn_end` record.
+  - Set the status to `Idle`, or `Error` when `is_error` is true; then refresh the branch.
+- **Process exit:**
+  - Exit while a turn is running, not caused by Stop: `Error`, with an error card that includes the stderr tail.
+  - Exit while idle: no status change; the next prompt respawns the process.
+
+### 8.4 Questions & Permission Requests (`Waiting`)
+When the CLI sends `{"type":"control_request","request_id":"<rid>","request":{"subtype":"can_use_tool","tool_name":"<name>","input":{...},"tool_use_id":"<id>"}}`, the status becomes `Waiting` and an interactive card appears inline:
+- **`tool_name == "AskUserQuestion"`:**
+  - The card shows each question with its options: single or multi-select, plus an "Other" free-text field.
+  - **Submit** answers with `behavior: "allow"`. `updatedInput` is the original input plus `answers`, an object that maps each question text to the selected label(s), joined with `", "`, or the free text.
+- **Any other tool:**
+  - The card shows the tool name and a summary of its input in the tool card format.
+  - **Allow** answers with `behavior: "allow"` and `updatedInput` set to the original input.
+  - **Deny** answers with `behavior: "deny"` and `message: "Denied by user"`.
+
+The response goes to stdin:
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"<rid>","response":{"behavior":"allow","updatedInput":{...}}}}
+```
+After answering, the status goes back to `Running`. The card stays in the transcript showing the decision (a `permission` record, §10.2). Persistent "always allow" rules are out of scope (§14).
+
+### 8.5 Stop (Interrupt)
+1. Deny any pending `can_use_tool` request.
+2. Send `{"type":"control_request","request_id":"trlui-<n>","request":{"subtype":"interrupt"}}`.
+3. Wait up to 5 s for the turn to end with a `result`. Then set the status to `Idle` and add an "Interrupted" divider. The `turn_end` record has status `interrupted`; usage is added only if the `result` included it.
+4. If no `result` arrives in time, kill the process (§11.1), set the status to `Idle`, and add the "Interrupted" divider. The next prompt resumes with `--resume`.
+
+The interrupt is a protocol message, so it works the same on every platform.
+
+### 8.6 Known Failure Hints
+Matched against the `result` error text and the stderr tail. Each match adds a hint to the error card:
+- **Not logged in:** "Run `claude` in a terminal and sign in." with a button that opens a new terminal in this worktree.
+- **Bypass permissions disabled by policy:** "Your organization disables bypass mode. Set `defaults.permission_mode` to `acceptEdits` or `manual` in `~/.trlui/config.json`."
+- **`claude` binary not found or too old:** the same message as the startup banner (§2.1).
+
+---
+
+## 9. Terminal Engine
+- **Spawn:** `alacritty_terminal::tty::new` with these options:
+  - shell: `$SHELL`, resolved as in §3.3, with `-l` on Unix; on Windows `%COMSPEC%`;
+  - working directory: the worktree path;
+  - environment: the resolved environment plus `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=Trlui`.
+- **Event loop:** `alacritty_terminal`'s `EventLoop` runs PTY I/O on its own thread and feeds `Term`. Trlui's event listener handles `Wakeup` (repaint), `Title` (ignored, since titles are Trlui-controlled), `ClipboardStore` / `ClipboardLoad`, `PtyWrite`, and `ChildExit(code)` (§6.3).
+- **Switching:** terminals keep running and buffering when not shown in the main panel. Switching back only repaints.
+
+---
+
+## 10. Persistence (`~/.trlui/`)
+
+### 10.1 Layout
 ```text
 ~/.trlui/
-├── config.json           # Projects, worktrees, session metadata, panel sizes
-├── trlui.sock            # Unix domain socket for single-instance CLI routing (runtime)
+├── config.json            # projects, worktrees, session metadata & stats, UI state
+├── trlui.lock             # single-instance lock (held while the GUI runs)
+├── trlui.sock             # IPC socket (runtime only)
+├── logs/trlui.log         # tracing output
 └── sessions/
-    └── <session_uuid>.json  # Cached UI chat history & cumulative token stats
+    └── <session_id>.jsonl # display transcript, one record per line
 ```
+`<session_id>` is the Trlui session `id`, e.g. `sess_01JG…`.
 
-### `config.json` Schema
+### 10.2 Transcript Records (`sessions/<id>.jsonl`)
+Records are appended as they become final: complete messages, never streaming deltas. Each line is one JSON object with `t` (type) and `ts` (RFC 3339):
+| `t` | Fields |
+| :--- | :--- |
+| `user` | `text` |
+| `assistant` | `message_id`, `text` (markdown) |
+| `tool_use` | `id`, `name`, `input`, `parent_tool_use_id` |
+| `tool_result` | `tool_use_id`, `content` (truncated to 64 KB), `is_error` |
+| `permission` | `request_id`, `tool_name`, `decision` (`allow` / `deny`), `answers` (optional) |
+| `divider` | `kind` (`interrupted` / `resumed`) |
+| `turn_end` | `status` (`ok` / `error` / `interrupted`), `duration_ms`, `usage`, `cost_usd`, `error` (optional) |
+
+When loading, a malformed last line (from a crash mid-write) is ignored. Stats are **not** stored here; `config.json` is the only source of truth for stats.
+
+### 10.3 Config Writes
+- **Single writer:** all mutations go through `AppState`, which schedules a write debounced to 500 ms. Session-identity changes (§8.2) are flushed immediately.
+- **Atomic write:** write `config.json.tmp`, `fsync` it, rename it over `config.json`, then `fsync` the directory.
+- **Startup only:** config is read only at startup. Manual edits must be made while Trlui is not running, or they are overwritten. The app menu's **Open Config Folder** reveals `~/.trlui/`.
+- **Corrupt file:** rename it to `config.json.corrupt-<timestamp>`, start with an empty config, and show a toast.
+- **Newer version:** if `version` is greater than this build supports, show an error and quit without writing.
+
+### 10.4 `config.json` Schema (version 1)
 ```json
 {
   "version": 1,
   "ui": {
     "sidebar_width": 280.0,
+    "sidebar_visible": true,
     "composer_height": 96.0,
-    "window_bounds": { "x": 100, "y": 100, "width": 1280, "height": 820 }
+    "window_bounds": { "x": 100, "y": 100, "width": 1280, "height": 820 },
+    "show_cost_estimate": false
   },
   "defaults": {
-    "branch_user_prefix": null
+    "branch_user_prefix": null,
+    "permission_mode": "bypassPermissions",
+    "claude_idle_timeout_minutes": 30,
+    "claude_path": null,
+    "git_path": null
   },
   "projects": [
     {
-      "id": "proj_01J...",
+      "id": "proj_01JG...",
       "name": "hibob",
       "root_path": "/Users/gregory/dev/hibob",
+      "base_remote": null,
+      "default_branch": null,
       "worktrees": [
         {
-          "id": "wt_01J...",
+          "id": "wt_01JG...",
           "path": "/Users/gregory/dev/hibob",
-          "branch": "main",
           "is_main": true,
+          "created_by_trlui": false,
+          "owns_branch": false,
           "show_archived": false,
           "sessions": []
         },
         {
-          "id": "wt_02J...",
+          "id": "wt_01JH...",
           "path": "/Users/gregory/dev/hibob.worktrees/my-feature",
-          "branch": "gregory-chris/my-feature",
           "is_main": false,
+          "created_by_trlui": true,
+          "owns_branch": true,
           "show_archived": false,
           "sessions": [
             {
-              "id": "sess_01J...",
-              "claude_session_id": "d8f3a1c0-...",
+              "id": "sess_01JH...",
+              "claude_session_id": "d8f3a1c0-5b2e-4c1a-9f0e-2a7b6c3d4e5f",
+              "claude_session_started": true,
               "title": "Refactor auth middleware for multi-tenant",
+              "title_is_custom": false,
               "archived": false,
               "created_at": "2026-12-22T15:00:00Z",
               "updated_at": "2026-12-22T15:14:22Z",
               "stats": {
+                "turns": 6,
                 "input_tokens": 18420,
                 "output_tokens": 4210,
                 "cache_read_tokens": 42000,
-                "elapsed_seconds": 728,
+                "cache_creation_tokens": 9100,
+                "turn_duration_ms": 728000,
+                "cost_usd_estimate": 0.14,
                 "last_model": "claude-sonnet-4-5"
               }
             }
@@ -272,30 +548,89 @@ While Claude Code persists its own internal conversation context for `--resume`,
   ]
 }
 ```
+- **IDs:** `proj_`, `wt_`, or `sess_` followed by a ULID. `claude_session_id` is a UUID v4.
+- **Paths:** absolute and canonical. `root_path` always equals the path of the worktree with `is_main: true`.
+- **Nullable fields:**
+  - `null` in `branch_user_prefix`, `base_remote`, or `default_branch` means auto-detect (§5.1, §5.2).
+  - `null` in `claude_path` or `git_path` means look the binary up on the resolved `PATH`.
+- **Stats:** `last_model` is `null` until the first `system/init` event. Other stats start at 0.
+- **Not stored:** branch names (live, §5.6) and session status (§6.2).
 
 ---
 
-## 8. Packaging & macOS Integration
-1. **macOS `.app` Bundle (`Trlui.app`):**
-   - Packaged via `cargo-bundle` (or a clean `Makefile` build script generating `Trlui.app/Contents/MacOS/trlui` and `Info.plist`).
-   - Placed in `/Applications/Trlui.app` so macOS **Spotlight** indexes and launches it natively without opening a Terminal window.
-2. **CLI Symlink (`trlui`):**
-   - Symlink `/usr/local/bin/trlui` (or `~/.local/bin/trlui`) -> `/Applications/Trlui.app/Contents/MacOS/trlui` (plus an optional `"Install 'trlui' Shell Command"` action inside the app menu, just like VS Code / Cursor).
-   - When invoked from a terminal with `trlui <path>`, the binary runs its fast CLI argument check: if a running GUI socket answers, it forwards `<path>` in milliseconds and exits cleanly back to the shell prompt.
+## 11. Process Management & Shutdown
+
+### 11.1 Stopping a Process
+- **Claude process, turn running:** interrupt as in §8.5 steps 1–3, waiting up to 5 s. Then close stdin and wait 3 s for exit. If it is still running, send `SIGTERM` to the process group, wait 2 s, then `SIGKILL` (`nix::sys::signal::killpg`). On Windows, use `Child::kill`.
+- **Claude process, idle:** close stdin and continue with the same timed escalation.
+- **Terminal:** drop the PTY. Closing the master sends `SIGHUP` to the shell's session. If the child hasn't exited after 2 s, send `SIGKILL`.
+
+### 11.2 Quit
+1. If any session is `Running` or `Waiting`, confirm: "N Claude sessions are still working. Quit anyway?"
+2. Stop every Claude process and terminal in parallel (§11.1). The total wait is bounded at 6 s.
+3. Flush `config.json` synchronously, remove the socket file, and release the lock.
 
 ---
 
-## 9. Suggested Implementation Milestones
-1. **Milestone 1 — Shell, Config & IPC:** Initialize `gpui` + `gpui-component` light-theme window, resizable two-pane split, `~/.trlui/config.json` persistence, and single-instance Unix socket (`trlui <path>` routing).
-2. **Milestone 2 — Git & Worktree Engine:** Implement `Add Project`, default branch & `git config user.name` detection, `git fetch` + `*.worktrees/<feature>` creation, fuzzy finder for existing worktrees, and confirmed worktree + branch deletion.
-3. **Milestone 3 — Claude Session Wrapper:** Implement `claude -p --output-format stream-json --dangerously-skip-permissions` runner, `--resume` continuity, auto-titling, rename, archive toggle, status indicators, markdown/tool rendering, and the bottom metrics bar.
-4. **Milestone 4 — Embedded PTY Terminal:** Integrate `portable-pty` + `alacritty_terminal` GPUI view with resize handling and background persistence across tab switches.
-5. **Milestone 5 — macOS Bundle & Polish:** Package `Trlui.app` for Spotlight, add CLI symlink installer, keyboard shortcuts (`Cmd+N` new session, `Cmd+T` new terminal, `Cmd+B` toggle sidebar), and graceful shutdown cleanup.
+## 12. Packaging & macOS Integration
+
+### 12.1 `Trlui.app`
+`scripts/bundle-macos.sh`:
+1. `cargo build --release -p trlui-app -p trlui-cli`
+2. `cargo bundle --release -p trlui-app` builds `Trlui.app` with `CFBundleIdentifier = dev.trlui.Trlui` and `LSMinimumSystemVersion = 13.0`.
+3. Copy the `trlui-cli` binary to `Trlui.app/Contents/Resources/bin/trlui`.
+4. Ad-hoc sign with `codesign --force --deep -s - Trlui.app`.
+
+Install the bundle in `/Applications/Trlui.app` so Spotlight indexes it. Developer ID signing and notarization are only needed for distribution (§14).
+
+### 12.2 `trlui` Shell Command
+The app menu item **Install 'trlui' Shell Command** offers two locations:
+- **`~/.local/bin/trlui` (default, no admin rights).** Creates the symlink to `/Applications/Trlui.app/Contents/Resources/bin/trlui`, creating `~/.local/bin` if needed. If `~/.local/bin` isn't on the resolved `PATH` (§3.3), the confirmation shows the line to add to the shell profile.
+- **`/usr/local/bin/trlui` (admin rights).** Creates the same symlink through an authorization prompt (`osascript … with administrator privileges`).
+
+The CLI finds the bundle by canonicalizing `current_exe()`, so it works through the symlink.
 
 ---
 
-## 10. Explicit MVP Non-Goals
-- No code editor, file explorer tree, or Git diff viewer.
-- No dark mode or custom theming engine.
-- No multi-agent / non-Claude providers.
-- No custom Anthropic API key billing prompts (relies strictly on existing local `claude` CLI login).
+## 13. Implementation Milestones
+1. **Shell, config & single instance:**
+   - Workspace crates; light-theme window with a resizable sidebar.
+   - `config.json` load and atomic save; login environment resolution; tool version checks.
+   - Lock, socket, and IPC protocol, plus the `trlui` CLI supporting `focus`. In dev builds the CLI launches the sibling binary.
+2. **Projects & Git engine:**
+   - Add and Remove Project; `OpenPath` via CLI; on-disk validation.
+   - Live branch names with watchers.
+   - User prefix and default-branch detection; worktree creation with fetch and `--no-track`.
+   - Attach-existing fuzzy finder; worktree deletion with the branch-ownership rules.
+3. **Claude sessions:**
+   - Long-running stream-json process with handshake, `--session-id` / `--resume`, and parsing (temporary messages replaced by final ones).
+   - Transcript JSONL and stats.
+   - Status model; question and permission cards; interrupt; idle timeout.
+   - Auto-title, rename, archive and unarchive, delete permanently; markdown and tool cards; status bar.
+   - The checks in §15 must pass before this milestone is done.
+4. **Terminals:** `alacritty_terminal` PTY and grid rendering, input and clipboard, resize, exit and restart, status bar.
+5. **Packaging & polish:** bundle script, shell command installer, keyboard shortcuts, quit flow, failure hints, logging.
+
+---
+
+## 14. Explicit MVP Non-Goals
+- No code editor, file tree, or Git diff viewer.
+- No dark mode or theming engine.
+- No providers other than Claude; no API-key billing flows. Trlui relies on the existing `claude` login.
+- No bare repositories (§4.1).
+- No settings UI; configuration is edited in `config.json` while Trlui is closed.
+- No persistent "always allow" permission rules from Trlui. Use Claude Code's own settings.
+- No image or file attachments in the composer.
+- No terminal persistence across restarts.
+- No coordination between concurrent sessions editing the same worktree.
+- No Developer ID signing, notarization, or auto-update.
+
+---
+
+## 15. Protocol Checks (required before Milestone 3 is done)
+These shapes follow the Claude Agent SDK control protocol. Verify each one against the pinned CLI (≥ 2.1.352) with a scripted fixture run, and update §8 if anything differs:
+1. The `initialize` control request is accepted, and `can_use_tool` requests arrive with `--permission-prompts host`, for both a permission-gated tool (in `manual` mode) and `AskUserQuestion` (in `bypassPermissions` mode).
+2. The `AskUserQuestion` answer format (`updatedInput.answers` keyed by question text) is what the CLI expects.
+3. The `interrupt` control request ends the turn with a `result` event, and `control_cancel_request` is sent for prompts that are pending when interrupted.
+4. `usage` and `total_cost_usd` on `result` are **per turn**, not cumulative for the life of the process. If they turn out to be cumulative, store the last value seen per process and add only the difference to `stats`.
+5. `--session-id <uuid>` on the first spawn followed by `--resume <uuid>` keeps the same `session_id` in `system/init`.
