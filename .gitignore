@@ -1,0 +1,59 @@
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+
+# Editors / IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.code-workspace
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+
+# Logs & local runtime
+*.log
+logs/
+.trlui/
+
+# Bundling / packaging outputs
+*.app/
+dist/
+bundle/
+*.dmg
+*.pkg
+
+# Test / coverage / profiling
+*.profraw
+*.profdata
+coverage/
+lcov.info
+tarpaulin-report.html
+
+# Claude / agent local scratch (keep project instructions tracked)
+.claude/settings.local.json
+.claude/sessions/
+.claude/cache/
